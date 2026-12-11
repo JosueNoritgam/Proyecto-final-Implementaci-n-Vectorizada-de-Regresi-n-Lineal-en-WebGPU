@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Benchmark WebGPU vs TensorFlow.js - Regresión Lineal</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgpu/dist/tf-backend-webgpu.js"></script>
+    <style>
+        body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
+        button { padding: 0.6rem 1.2rem; font-size: 1rem; cursor: pointer; }
+        pre { background: #f4f4f4; padding: 1rem; border-radius: 6px; overflow-x: auto; }
+    </style>
+</head>
+<body>
+    <h1>Benchmark: Regresión Lineal Vectorizada (WebGPU vs TF.js)</h1>
+    <button id="runBtn">Ejecutar Benchmark Completo</button>
+    <pre id="output">Presiona el botón para iniciar...</pre>
+
+    <script type="module">
+        import { LinearRegressionWebGPU } from './src/webgpu/LinearRegressionWebGPU.js';
+
+        const out = document.getElementById('output');
+        const log = (msg) => { out.textContent += '\n' + msg; };
+
+        function generateSyntheticData(m, n) {
+            const X = new Float32Array(m * n);
+            const y = new Float32Array(m);
+            for (let i = 0; i < m; i++) {
+                let sum = 0;
+                for (let j = 0; j < n; j++) {
+                    const val = Math.random() * 2 - 1;
+                    X[i * n + j] = val;
+                    sum += val * (j + 1) * 0.1;
+                }
+                y[i] = sum + (Math.random() * 0.05);
+            }
+            return { X, y };
+        }
+
+        document.getElementById('runBtn').addEventListener('click', async () => {
+            out.textContent = 'Iniciando pruebas...';
+            if (!navigator.gpu) {
+                log('ERROR: WebGPU no está soportado en este navegador.');
+                return;
+            }
+            const adapter = await navigator.gpu.requestAdapter();
+            const device = await adapter.requestDevice();
+            const shaderCode = await (await fetch('./src/shaders/linear_regression.wgsl')).text();
+
+            const model = new LinearRegressionWebGPU(device, shaderCode);
+            const warmupMs = await model.init();
+            log(`WebGPU Warm-up (compilación de shaders): ${warmupMs.toFixed(2)} ms`);
+
+            const sizes = [1000, 10000, 100000, 1000000];
+            const features = 32;
+            const epochs = 100;
+
+            for (const m of sizes) {
+                log(`\n--- Dataset N=${m}, D=${features}, Epochs=${epochs} ---`);
+                const { X, y } = generateSyntheticData(m, features);
+
+                const resWebGPU = await model.fit(X, y, m, features, 0.01, epochs);
+                log(`[WebGPU Nativo] Transfer: ${resWebGPU.transferTimeMs.toFixed(2)} ms | Train: ${resWebGPU.trainTimeMs.toFixed(2)} ms | ms/época: ${resWebGPU.msPerEpoch.toFixed(4)}`);
+
+                // Baseline TensorFlow.js (WebGL / WebGPU)
+                await tf.setBackend('webgl');
+                await tf.ready();
+                const xTensor = tf.tensor2d(X, [m, features]);
+                const yTensor = tf.tensor2d(y, [m, 1]);
+                let theta = tf.variable(tf.zeros([features, 1]));
+                const alpha = 0.01;
+
+                const tTfStart = performance.now();
+                for (let e = 0; e < epochs; e++) {
+                    tf.tidy(() => {
+                        const pred = xTensor.matMul(theta);
+                        const err = pred.sub(yTensor);
+                        const grad = xTensor.transpose().matMul(err).div(m);
+                        theta.assign(theta.sub(grad.mul(alpha)));
+                    });
+                }
+                await theta.data();
+                const tfTime = performance.now() - tTfStart;
+                log(`[TF.js WebGL] Train: ${tfTime.toFixed(2)} ms | ms/época: ${(tfTime / epochs).toFixed(4)}`);
+
+                xTensor.dispose(); yTensor.dispose(); theta.dispose();
+            }
+        });
+    </script>
+</body>
+</html>
